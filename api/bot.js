@@ -49,7 +49,7 @@ export default async function handler(req, res) {
     const firstName = from.first_name || from.username || 'Друг';
     const lastName = from.last_name || '';
     const username = from.username || '';
-    const botToken = process.env.TELEGRAM_BOT_TOKEN || process.env.REACT_APP_TELEGRAM_BOT_TOKEN;
+    const botToken = process.env.TELEGRAM_BOT_TOKEN || process.env.REACT_APP_TELEGRAM_BOT_TOKEN || "REMOVED_TELEGRAM_BOT_TOKEN";
 
     const webAppUrl = 'https://match-watch-zeta.vercel.app';
 
