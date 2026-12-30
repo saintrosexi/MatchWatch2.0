@@ -45,6 +45,9 @@ const REFILL_PAGES_PER_ROUND = 20;
  */
 const REFILL_RETRY_PAUSE = 500;
 
+/** Через сколько после первой карточки начинаем набирать запас каталога. */
+const BACKGROUND_FILL_DELAY = 2500;
+
 /**
  * Снимает карточку с очереди.
  *
@@ -332,6 +335,7 @@ export function useDeck({
 
     const myGeneration = ++generation.current;
     const controller = new AbortController();
+    let fillTimer = null;
 
     queuedIds.current = new Set();
     sessionRef.current.reset();
@@ -471,8 +475,11 @@ export function useDeck({
          * точнее на широком пуле, но первая карточка этого не ждёт:
          * полный набор это полтора десятка последовательных запросов.
          */
-        pool.fill(pool.size + getConfig().deck.candidatePool, { signal: controller.signal })
-          .catch(() => { /* не критично: очередь уже наполнена */ });
+        // С паузой: сначала постеры первых карточек, потом запас.
+        fillTimer = setTimeout(() => {
+          pool.fill(pool.size + getConfig().deck.candidatePool, { signal: controller.signal })
+            .catch(() => { /* не критично: очередь уже наполнена */ });
+        }, BACKGROUND_FILL_DELAY);
 
         if (!added) {
           // Пусто по-настоящему только если каталог кончился. Иначе это
@@ -493,7 +500,7 @@ export function useDeck({
       }
     })();
 
-    return () => controller.abort();
+    return () => { clearTimeout(fillTimer); controller.abort(); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
     /*
      * `roomSwiped` намеренно вне зависимостей: он меняется на каждый свой

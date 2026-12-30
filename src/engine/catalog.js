@@ -177,6 +177,7 @@ export class CatalogPool {
       for (const payload of [recs, similar]) {
         for (const title of payload?.titles ?? []) {
           if (!title?.id || this.titles.has(title.id)) continue;
+          if (!fitsFilters(title, this.filters)) continue;
           this.titles.set(title.id, title);
           added += 1;
         }
@@ -203,10 +204,10 @@ export class CatalogPool {
     this.primed = true;
 
     try {
-      const payload = await api.enrich(COLD_START_IDS, { signal });
+      const payload = await api.enrichFixed(COLD_START_IDS);
       let added = 0;
       for (const title of payload.titles ?? []) {
-        if (this.titles.has(title.id)) continue;
+        if (this.titles.has(title.id) || !fitsFilters(title, this.filters)) continue;
         this.titles.set(title.id, { ...title, enriched: true });
         added += 1;
       }
@@ -290,6 +291,42 @@ export class CatalogPool {
     }
     return this.size;
   }
+}
+
+/**
+ * Подходит ли фильм под фильтры человека.
+ *
+ * Нужно тому, что приезжает мимо `discover`: стартовому набору и похожим
+ * на любимые. Они условий отбора не принимают, и при выбранной «комедии»
+ * лента новичка начиналась с драм и триллеров.
+ *
+ * Неизвестное поле не повод выбросить фильм — судим по тому, что знаем.
+ */
+export function fitsFilters(title, filters = {}) {
+  const { genres, yearFrom, yearTo, minRating, maxRuntime, originalLanguage } = filters ?? {};
+  if (genres?.length && title.genreIds
+    && !genres.every((g) => title.genreIds.map(String).includes(String(g)))) return false;
+  if (title.year && yearFrom && title.year < yearFrom) return false;
+  if (title.year && yearTo && title.year > yearTo) return false;
+  if (minRating && title.rating != null && title.rating < minRating) return false;
+  if (maxRuntime && title.runtime && title.runtime > maxRuntime) return false;
+  if (originalLanguage && title.language && title.language !== originalLanguage) return false;
+  return true;
+}
+
+/**
+ * Заказывает начало каталога заранее, пока идёт вход.
+ *
+ * Раньше запросы стояли в очередь: вход, затем история, затем страницы
+ * каталога по одной. Каталог от человека не зависит, и ждать входа ему
+ * незачем: к сборке колоды ответы уже лежат в памяти.
+ */
+export function warmCatalog(filters = {}) {
+  const pages = Math.ceil(getConfig().deck.firstFill / 20);
+  const calls = [api.enrichFixed(COLD_START_IDS)];
+  for (let page = 1; page <= pages; page += 1) calls.push(api.catalog(buildParams(filters, page)));
+  // Не вышло — лента запросит то же самое обычным путём.
+  return Promise.allSettled(calls);
 }
 
 function buildParams(filters, page) {

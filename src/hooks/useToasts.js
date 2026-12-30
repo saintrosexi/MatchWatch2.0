@@ -1,4 +1,4 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 
 let counter = 0;
 
@@ -17,11 +17,11 @@ export function useToasts() {
     return id;
   }, [dismiss]);
 
-  return {
+  return useMemo(() => ({
     toasts,
     push,
     dismiss,
     success: (m, o) => push(m, { ...o, tone: 'success' }),
     error: (m, o) => push(m, { ...o, tone: 'error', ttl: 5200 }),
-  };
+  }), [toasts, push, dismiss]);
 }

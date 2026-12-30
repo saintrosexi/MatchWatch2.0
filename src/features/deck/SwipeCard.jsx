@@ -1,4 +1,4 @@
-import { forwardRef } from 'react';
+import { forwardRef, memo } from 'react';
 import { Clock, Compass, Heart, Sparkles, Star } from '../../ui/icons.js';
 import { Poster } from '../../ui/Poster.jsx';
 import { tagLabel } from '../../../shared/taxonomy/tagOntology.js';
@@ -12,7 +12,8 @@ const RUNTIME = (minutes) => (minutes ? `${Math.floor(minutes / 60)} ч ${minute
  * что совпали с накопленным профилем. Разведочная карточка помечается
  * честно, чтобы неожиданная рекомендация не выглядела ошибкой алгоритма.
  */
-export const SwipeCard = forwardRef(function SwipeCard(
+/* memo: карточки под верхней не перерисовываются, пока сами не изменились. */
+export const SwipeCard = memo(forwardRef(function SwipeCard(
   { entry, depth = 0, isTop = false, bind, onOpenDetails, verticalHints = true },
   ref,
 ) {
@@ -156,7 +157,7 @@ export const SwipeCard = forwardRef(function SwipeCard(
       </div>
     </article>
   );
-});
+}));
 
 /** Совпавшие теги идут первыми — они объясняют выдачу. */
 function topTags(title, matchedTags, limit = 5) {

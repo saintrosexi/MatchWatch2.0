@@ -26,6 +26,12 @@ const RETRY_DELAY = 15_000;
 const handlers = new Map();
 const listeners = new Set();
 
+/** Сколько записей прямо сейчас в пути. */
+let writing = 0;
+
+/** Есть ли решения, которых база ещё не знает. */
+export const hasUnsavedWrites = () => writing > 0 || flushing || pendingCount() > 0;
+
 let flushing = false;
 let timer = null;
 
@@ -63,10 +69,17 @@ export const registerHandler = (kind, handler) => handlers.set(kind, handler);
 export async function durableWrite(kind, payload, { key } = {}) {
   const handler = handlers.get(kind);
   if (!handler) throw new Error(`Нет обработчика записи «${kind}»`);
+  writing += 1;
 
   try {
     if (!isOnline()) throw new Error('offline');
     await handler(payload);
+    /*
+     * Доехало свежее решение — значит, старое по тому же фильму,
+     * застрявшее в очереди, больше не нужно: доставленное следом,
+     * оно отменило бы новое.
+     */
+    if (key) forget(key);
     return { delivered: true };
   } catch (error) {
     enqueue({ kind, payload, key: key ?? `${kind}:${Date.now()}` });
@@ -77,7 +90,17 @@ export async function durableWrite(kind, payload, { key } = {}) {
     });
     scheduleFlush();
     return { delivered: false, queued: true };
+  } finally {
+    writing -= 1;
   }
+}
+
+function forget(key) {
+  const items = read();
+  const left = items.filter((i) => i.key !== key);
+  if (left.length === items.length) return;
+  write(left);
+  notify();
 }
 
 function enqueue(item) {
@@ -100,7 +123,7 @@ export async function flushOutbox() {
   let sent = 0;
 
   try {
-    let items = read();
+    const items = read();
     const survivors = [];
 
     for (const item of items) {
@@ -126,10 +149,21 @@ export async function flushOutbox() {
       }
     }
 
-    write(survivors);
+    /*
+     * Пока шла доставка, человек мог отметить что-то ещё. Перезапись
+     * очереди списком выживших такие отметки теряла — поэтому убираем
+     * только то, что действительно обработали.
+     */
+    const id = (i) => `${i.key}@${i.at}`;
+    const handled = new Set(items.map(id));
+    const retry = new Map(survivors.map((i) => [id(i), i]));
+    const left = read()
+      .map((i) => (handled.has(id(i)) ? retry.get(id(i)) : i))
+      .filter(Boolean);
+    write(left);
     notify();
-    if (survivors.length) scheduleFlush();
-    return { sent, left: survivors.length };
+    if (left.length) scheduleFlush();
+    return { sent, left: left.length };
   } finally {
     flushing = false;
   }

@@ -32,7 +32,7 @@ const fromRow = (row) => (row ? hydrateProfile({
   updatedAt: row.updated_at ? new Date(row.updated_at).getTime() : Date.now(),
 }) : hydrateProfile(null));
 
-const toRow = (userId, profile) => {
+const toRow = (userId, profile, at) => {
   const p = serializeProfile(profile);
   return {
     user_id: userId,
@@ -40,9 +40,60 @@ const toRow = (userId, profile) => {
     tag_weights: p.tagWeights,
     counts: p.counts,
     signals: p.signals,
-    updated_at: new Date().toISOString(),
+    updated_at: at ?? new Date().toISOString(),
   };
 };
+
+/*
+ * Свои записи возвращаются к нам же событиями живой подписки.
+ *
+ * Один свайп — это две-три записи в разные таблицы, и на каждую база
+ * присылала событие, а мы в ответ перечитывали все пять таблиц целиком
+ * и заново тянули из каталога карточки опор. На пятнадцать свайпов
+ * выходило тридцать пять полных загрузок истории — отсюда и тормоза.
+ * Собственную запись экран уже показывает, перечитывать по ней нечего.
+ */
+const ECHO_TTL_MS = 60_000;
+const ownWrites = new Map(); // подпись записи -> до какого момента помним
+const ms = (value) => new Date(value ?? 0).getTime();
+
+function expectEcho(...signatures) {
+  const now = Date.now();
+  for (const [key, until] of ownWrites) if (until < now) ownWrites.delete(key);
+  for (const key of signatures) ownWrites.set(key, now + ECHO_TTL_MS);
+}
+
+/** Событие базы вызвано нашей собственной записью из этой вкладки. */
+export function isOwnEcho(event) {
+  const { table, eventType } = event ?? {};
+  const row = eventType === 'DELETE' ? event.old : event?.new;
+  if (!row) return false;
+
+  const key = eventType === 'DELETE' ? `${table}:del:${row.title_id}`
+    : table === 'favorites' ? `favorites:add:${row.title_id}`
+      : table === 'title_history' ? `title_history:${row.title_id}:${ms(row.updated_at)}`
+        : table === 'taste_profiles' ? `taste_profiles:${ms(row.updated_at)}`
+          : null;
+  return key !== null && (ownWrites.get(key) ?? 0) >= Date.now();
+}
+
+/** Момент самого свежего профиля вкуса, отправленного отсюда. */
+let latestTasteAt = 0;
+
+/** Метка времени записи: по ней узнаём своё событие и отличаем старый профиль. */
+function stampWrite() {
+  const now = Math.max(Date.now(), latestTasteAt + 1);
+  latestTasteAt = now;
+  return new Date(now).toISOString();
+}
+
+/**
+ * Запись, пролежавшая в очереди, везёт с собой профиль вкуса того дня.
+ * Если с тех пор уехал более свежий, старый его бы затёр.
+ */
+const tasteWrite = (uid, taste, at) => (!taste || (at && ms(at) < latestTasteAt)
+  ? Promise.resolve({ error: null })
+  : supabase.from('taste_profiles').upsert(toRow(uid, taste, at), { onConflict: 'user_id' }));
 
 /** Загружает всё состояние пользователя параллельными запросами. */
 export async function loadUserState(uid) {
@@ -232,6 +283,7 @@ export function applyLocalDecision(state, title, action, { rating } = {}) {
   const list = LIST_BY_ACTION[action];
   if (list) next[list][title.id] = entry;
 
+  next.anchors = anchorsAfter(state.anchors, title, action, rating);
   return next;
 }
 
@@ -251,7 +303,39 @@ export function removeLocalDecision(state, titleId) {
   delete next.watched[titleId];
   delete next.favorites[titleId];
   delete next.ratings[titleId];
+  if (state.anchors) next.anchors = withoutAnchor(state.anchors, titleId);
   return next;
+}
+
+/** Опоры без этого фильма. Нечего убирать — та же ссылка, чтобы не будить эффекты. */
+function withoutAnchor(anchors, titleId) {
+  const has = (list) => list?.some((a) => a.id === titleId);
+  if (!has(anchors.loved) && !has(anchors.refused)) return anchors;
+  return {
+    loved: (anchors.loved ?? []).filter((a) => a.id !== titleId),
+    refused: (anchors.refused ?? []).filter((a) => a.id !== titleId),
+  };
+}
+
+/**
+ * Опоры вкуса после решения — теми же правилами, что и `anchorsFrom`.
+ *
+ * Раньше их обновляла перезагрузка всей истории после каждого свайпа.
+ */
+function anchorsAfter(anchors, title, action, rating, config = RECOMMENDATION_CONFIG) {
+  const base = withoutAnchor(anchors ?? { loved: [], refused: [] }, title.id);
+  const entry = { id: title.id, title: title.title ?? null, at: Date.now() };
+  const loves = ['favorite', 'match', 'like'].includes(action)
+    || (rating ?? 0) > (config.rating?.neutral ?? 6);
+
+  if (loves) {
+    return { ...base, loved: [entry, ...(base.loved ?? [])].slice(0, config.affinity?.maxAnchors ?? 40) };
+  }
+  if (action === 'dislike') {
+    return { ...base, refused: [entry, ...(base.refused ?? [])].slice(0, config.affinity?.maxRefused ?? 60) };
+  }
+  // Ничего не поменялось — и прежней ссылки достаточно.
+  return anchors ? base : anchors;
 }
 
 /** Отбирает из истории записи нужных действий и сортирует по свежести. */
@@ -300,7 +384,7 @@ export function subscribeUserState(uid, onChange) {
       schema: 'public',
       table,
       filter: table === 'profiles' ? `id=eq.${uid}` : `user_id=eq.${uid}`,
-    }, () => onChange());
+    }, (event) => { if (!isOwnEcho({ ...event, table })) onChange(); });
   }
   channel.subscribe();
 
@@ -315,14 +399,12 @@ export function subscribeUserState(uid, onChange) {
    отметка оставалась бы только на экране, а после перезагрузки
    исчезала — ровно то, что выглядит как потеря списка. */
 
-registerHandler('reaction', async ({ uid, titleId, action, title, taste, addFavorite }) => {
-  const writes = [
-    supabase.from('taste_profiles').upsert(toRow(uid, taste), { onConflict: 'user_id' }),
-  ];
+registerHandler('reaction', async ({ uid, titleId, action, title, taste, addFavorite, at }) => {
+  const writes = [tasteWrite(uid, taste, at)];
 
   if (action) {
     writes.push(supabase.from('title_history').upsert({
-      user_id: uid, title_id: titleId, action, title, updated_at: new Date().toISOString(),
+      user_id: uid, title_id: titleId, action, title, updated_at: at ?? new Date().toISOString(),
     }, { onConflict: 'user_id,title_id' }));
   }
 
@@ -337,25 +419,23 @@ registerHandler('reaction', async ({ uid, titleId, action, title, taste, addFavo
   if (failed) throw Object.assign(new Error(failed.error.message), { code: failed.error.code });
 });
 
-registerHandler('undo', async ({ uid, titleId, taste }) => {
+registerHandler('undo', async ({ uid, titleId, taste, at }) => {
   const results = await Promise.all([
     supabase.from('title_history').delete().eq('user_id', uid).eq('title_id', titleId),
     supabase.from('favorites').delete().eq('user_id', uid).eq('title_id', titleId),
-    taste
-      ? supabase.from('taste_profiles').upsert(toRow(uid, taste), { onConflict: 'user_id' })
-      : Promise.resolve({ error: null }),
+    tasteWrite(uid, taste, at),
   ]);
   const failed = results.find((r) => r.error);
   if (failed) throw Object.assign(new Error(failed.error.message), { code: failed.error.code });
 });
 
-registerHandler('rating', async ({ uid, titleId, title, rating, action, taste }) => {
+registerHandler('rating', async ({ uid, titleId, title, rating, action, taste, at }) => {
   const results = await Promise.all([
     supabase.from('title_history').upsert({
       user_id: uid, title_id: titleId, title, rating, action,
-      updated_at: new Date().toISOString(),
+      updated_at: at ?? new Date().toISOString(),
     }, { onConflict: 'user_id,title_id' }),
-    supabase.from('taste_profiles').upsert(toRow(uid, taste), { onConflict: 'user_id' }),
+    tasteWrite(uid, taste, at),
   ]);
   const failed = results.find((r) => r.error);
   if (failed) throw Object.assign(new Error(failed.error.message), { code: failed.error.code });
@@ -376,8 +456,17 @@ export async function recordReaction({
    * она не попадала вовсе, и проверить было нечем.
    */
   prediction = null,
+  /**
+   * Новый профиль отдаётся сразу, а не после ответа базы.
+   *
+   * Иначе второй свайп, сделанный пока едет запись первого, считался бы
+   * от старого профиля и стирал его сигнал: при быстром листании лента
+   * училась только на части решений.
+   */
+  onTaste = null,
 }) {
   const nextTaste = applySignal(taste, title, action);
+  onTaste?.(nextTaste);
   const historyValue = action === ACTION.INSPECT ? null : action;
 
   trackMetric(action === ACTION.FAVORITE ? METRIC.FAVORITE : METRIC.SWIPE, {
@@ -402,8 +491,13 @@ export async function recordReaction({
     return nextTaste;
   }
 
+  const at = stampWrite();
+  expectEcho(`taste_profiles:${ms(at)}`, `title_history:${title.id}:${ms(at)}`,
+    ...(action === ACTION.FAVORITE ? [`favorites:add:${title.id}`] : []));
+
   await durableWrite('reaction', {
     uid,
+    at,
     titleId: title.id,
     action: historyValue,
     title: titleStub(title),
@@ -417,6 +511,7 @@ export async function recordReaction({
 export async function toggleFavorite({ uid, title, isFavorite, taste }) {
   if (isFavorite) {
     if (supabaseReady() && uid) {
+      expectEcho(`favorites:del:${title.id}`);
       await guarded(
         () => supabase.from('favorites').delete().eq('user_id', uid).eq('title_id', title.id),
         { module: MODULE.VAULT, description: 'remove favorite' },
@@ -428,19 +523,25 @@ export async function toggleFavorite({ uid, title, isFavorite, taste }) {
 }
 
 /** Отметка «уже посмотрел» — тайтл исчезает из будущих личных колод. */
-export async function markWatchedPersonal({ uid, title, taste, watched = true }) {
+export async function markWatchedPersonal({ uid, title, taste, watched = true, onTaste = null }) {
   const nextTaste = watched ? applySignal(taste, title, ACTION.WATCHED) : taste;
+  onTaste?.(nextTaste);
   if (!supabaseReady() || !uid) return nextTaste;
+
+  const at = stampWrite();
+  expectEcho(`taste_profiles:${ms(at)}`, `title_history:${title.id}:${ms(at)}`,
+    ...(watched ? [] : [`title_history:del:${title.id}`, `favorites:del:${title.id}`]));
 
   await (watched
     ? durableWrite('reaction', {
       uid,
+      at,
       titleId: title.id,
       action: ACTION.WATCHED,
       title: titleStub(title),
       taste: nextTaste,
     }, { key: `reaction:${uid}:${title.id}` })
-    : durableWrite('undo', { uid, titleId: title.id, taste: nextTaste },
+    : durableWrite('undo', { uid, at, titleId: title.id, taste: nextTaste },
       { key: `reaction:${uid}:${title.id}` }));
 
   if (watched) trackMetric(METRIC.WATCHED_MARK, {});
@@ -464,7 +565,10 @@ export async function undoDecision({ uid, titleId, previousTaste }) {
     return previousTaste;
   }
 
-  await durableWrite('undo', { uid, titleId, taste: previousTaste },
+  const at = stampWrite();
+  expectEcho(`taste_profiles:${ms(at)}`, `title_history:del:${titleId}`, `favorites:del:${titleId}`);
+
+  await durableWrite('undo', { uid, at, titleId, taste: previousTaste },
     { key: `reaction:${uid}:${titleId}` });
 
   return previousTaste;
@@ -486,16 +590,23 @@ export async function undoDecision({ uid, titleId, previousTaste }) {
  * любимое: список опустошался бы ровно тем действием, которого мы
  * добиваемся. Поэтому вызывающий может сохранить прежнее решение.
  */
-export async function rateTitle({ uid, title, rating, taste, action = ACTION.WATCHED }) {
+export async function rateTitle({
+  uid, title, rating, taste, action = ACTION.WATCHED, onTaste = null,
+}) {
   const nextTaste = applyRating(taste, title, rating);
+  onTaste?.(nextTaste);
 
   if (!supabaseReady() || !uid) {
     saveLocal(STORAGE_KEYS.GUEST_TASTE, serializeProfile(nextTaste));
     return nextTaste;
   }
 
+  const at = stampWrite();
+  expectEcho(`taste_profiles:${ms(at)}`, `title_history:${title.id}:${ms(at)}`);
+
   await durableWrite('rating', {
     uid,
+    at,
     titleId: title.id,
     title: titleStub(title),
     rating,
@@ -640,23 +751,36 @@ function anchorsFrom(history, favorites, { config = RECOMMENDATION_CONFIG } = {}
  * работает по накопленному вектору, как раньше, — просто хуже. Дождаться
  * их важнее, чем задержать первый экран.
  */
+const anchorCards = new Map();
+
 export async function resolveAnchors(anchors, { signal } = {}) {
-  const ids = [...(anchors?.loved ?? []), ...(anchors?.refused ?? [])]
+  const all = [...(anchors?.loved ?? []), ...(anchors?.refused ?? [])];
+  if (!all.length) return { loved: [], refused: [] };
+
+  /*
+   * Тянем только незнакомые. Набор меняется на один фильм за свайп,
+   * и перезапрашивать ради него остальную сотню незачем.
+   */
+  const ids = all
+    .filter((a) => !anchorCards.has(a.id))
     .map((a) => Number(parseTitleId(a.id)?.externalId))
     .filter(Number.isFinite);
 
-  if (!ids.length) return { loved: [], refused: [] };
-
-  const byId = new Map();
-  // Каталог принимает не больше двух десятков за раз.
-  for (let i = 0; i < ids.length; i += 24) {
+  // Каталог принимает не больше двух десятков за раз; пачки едут вместе.
+  const chunks = [];
+  for (let i = 0; i < ids.length; i += 24) chunks.push(ids.slice(i, i + 24));
+  await Promise.all(chunks.map(async (chunk) => {
     try {
-      const payload = await api.enrich(ids.slice(i, i + 24), { signal });
-      for (const title of payload?.titles ?? []) byId.set(title.id, title);
+      const payload = await api.enrich(chunk, { signal });
+      for (const title of payload?.titles ?? []) {
+        if (!Object.keys(title.tags ?? {}).length) continue;
+        anchorCards.set(title.id, { title: title.title, tags: title.tags, moods: title.moods ?? null });
+      }
     } catch {
       // Часть опор не доехала — работаем с тем, что есть.
     }
-  }
+  }));
+  const byId = anchorCards;
 
   const shape = (list) => (list ?? [])
     .map((a) => {

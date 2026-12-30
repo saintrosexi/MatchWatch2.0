@@ -339,8 +339,7 @@
    * с текстом панели, и разобрать нельзя ни то, ни другое.
    */
   background: color-mix(in srgb, var(--ink-abyss) 97%, transparent);
-  /* Токен уже содержит саму функцию — оборачивать его в blur() нельзя. */
-  backdrop-filter: var(--glass-blur);
+  /* Размытия нет: на фоне в 97% его не видно, а под панелью едет карточка. */
   animation: rate-ask-in var(--dur-base) var(--ease-out) both;
 }
 .rate-ask__lead {

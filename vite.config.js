@@ -3,9 +3,26 @@ import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import { devServerApi } from './devServerApi.js';
 
+/**
+ * Выбрасывает начертания иконок, которыми мы не пользуемся.
+ *
+ * В наборе у каждой иконки шесть рисунков, и в бандл едут все шесть,
+ * хотя рисуем мы тремя: regular, fill и bold. Понадобится другое
+ * начертание — его надо убрать из этого списка, иначе иконка будет пустой.
+ */
+const UNUSED_WEIGHT = /\n {2}\[\n {4}"(?:duotone|light|thin)",[\s\S]*?\n {2}\],?(?=\n)/g;
+const slimIcons = () => ({
+  name: 'matchwatch:slim-icons',
+  apply: 'build',
+  transform(code, id) {
+    if (!/@phosphor-icons\/react\/dist\/defs\//.test(id)) return null;
+    return { code: code.replace(UNUSED_WEIGHT, ''), map: null };
+  },
+});
+
 export default defineConfig({
   // Локально серверлес-функции из api/ обслуживает плагин, на проде — Vercel.
-  plugins: [react(), devServerApi()],
+  plugins: [slimIcons(), react(), devServerApi()],
   server: {
     port: 5173,
     host: true,
@@ -37,7 +54,7 @@ export default defineConfig({
          */
         manualChunks: {
           supabase: ['@supabase/supabase-js'],
-          react: ['react', 'react-dom'],
+          react: ['react', 'react-dom', 'react-dom/client'],
         },
       },
     },

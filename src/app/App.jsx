@@ -69,7 +69,7 @@ import { MoodBars } from '../ui/Radar.jsx';
 
 import { ACTION, createEmptyProfile, hydrateProfile } from '../engine/tasteProfile.js';
 import {
-  loadUserState, subscribeUserState, recordReaction, toggleFavorite,
+  loadUserState, subscribeUserState, recordReaction,
   undoDecision, markWatchedPersonal, rateTitle,
   applyLocalDecision, removeLocalDecision, mergeUserState,
   resolveAnchors,
@@ -82,7 +82,7 @@ import { JOIN_SOURCE, roomExcludedTitles } from '../engine/rooms.js';
 
 import { loadLocal, saveLocal, STORAGE_KEYS } from '../lib/storage.js';
 import { subscribeNetwork } from '../lib/network.js';
-import { startOutbox, subscribeOutbox, flushOutbox } from '../lib/outbox.js';
+import { startOutbox, subscribeOutbox, hasUnsavedWrites } from '../lib/outbox.js';
 import {
   setHapticsEnabled, getStartRoomCode, getStartDestination, getStartParamRaw,
   enableClosingConfirmation, haptic,
@@ -212,7 +212,16 @@ export default function App() {
   const [coachOpen, setCoachOpen] = useState(false);
   /* Своё состояние у каждого экрана: подсказки разные и живут порознь. */
   const [roomsCoachOpen, setRoomsCoachOpen] = useState(false);
-  const [taste, setTaste] = useState(createEmptyProfile);
+  const [taste, setTasteState] = useState(createEmptyProfile);
+  /*
+   * Самый свежий профиль — в ссылке. Два свайпа могут прийти раньше
+   * перерисовки, и второй обязан считаться от результата первого.
+   */
+  const tasteRef = useRef(taste);
+  const setTaste = useCallback((next) => {
+    tasteRef.current = next;
+    setTasteState(next);
+  }, []);
 
   const [detailsEntry, setDetailsEntry] = useState(null);
   const [filtersOpen, setFiltersOpen] = useState(false);
@@ -262,17 +271,22 @@ export default function App() {
    * по накопленному вектору, просто хуже.
    */
   const [anchors, setAnchors] = useState(null);
+  const anchorsLoaded = useRef(false);
 
   useEffect(() => {
     const raw = userState?.anchors;
     if (!raw?.loved?.length && !raw?.refused?.length) { setAnchors(null); return undefined; }
 
     let cancelled = false;
-    resolveAnchors(raw)
-      .then((resolved) => { if (!cancelled) setAnchors(resolved); })
-      .catch(() => { if (!cancelled) setAnchors(null); });
+    // Первый раз — сразу, дальше ждём паузы между свайпами.
+    const timer = setTimeout(() => {
+      anchorsLoaded.current = true;
+      resolveAnchors(raw)
+        .then((resolved) => { if (!cancelled) setAnchors(resolved); })
+        .catch(() => { if (!cancelled) setAnchors(null); });
+    }, anchorsLoaded.current ? 1200 : 0);
 
-    return () => { cancelled = true; };
+    return () => { cancelled = true; clearTimeout(timer); };
   }, [userState?.anchors]);
 
   const room = useRoom({ user: roomUser, taste, anchors });
@@ -345,6 +359,17 @@ export default function App() {
 
   useEffect(() => { saveLocal(STORAGE_KEYS.FILTERS, filters); }, [filters]);
 
+  /** Счётчик своих решений: ответ базы, снятый до решения, уже устарел. */
+  const decisions = useRef(0);
+  const decide = useCallback((title, action, options) => {
+    decisions.current += 1;
+    setUserState((prev) => applyLocalDecision(prev, title, action, options));
+  }, []);
+  const undecide = useCallback((titleId) => {
+    decisions.current += 1;
+    setUserState((prev) => removeLocalDecision(prev, titleId));
+  }, []);
+
   /** Чьё состояние сейчас загружено. */
   const stateOwner = useRef(null);
 
@@ -395,14 +420,29 @@ export default function App() {
 
     // Подписка сообщает лишь факт изменения: состояние перечитываем целиком,
     // иначе пять таблиц пришлось бы сливать вручную и расхождения неизбежны.
-    const unsubscribe = subscribeUserState(user?.uid, () => {
-      if (!alive) return;
-      loadUserState(user?.uid).then((state) => {
-        // Сбойный разрез не должен стирать то, что уже показано:
-        // «список не приехал» и «список пуст» выглядят одинаково.
-        if (alive) setUserState((prev) => mergeUserState(prev, state));
-      });
-    });
+    //
+    // События приходят пачками, поэтому перечитываем один раз, после паузы.
+    // И только когда свои решения уже в базе: иначе ответ, в котором их
+    // ещё нет, снял бы с экрана только что поставленную отметку.
+    let reloadTimer = null;
+    const scheduleReload = () => {
+      clearTimeout(reloadTimer);
+      reloadTimer = setTimeout(() => {
+        if (!alive) return;
+        if (hasUnsavedWrites()) { scheduleReload(); return; }
+        const before = decisions.current;
+        loadUserState(user?.uid)
+          .then((state) => {
+            if (!alive) return;
+            if (decisions.current !== before || hasUnsavedWrites()) { scheduleReload(); return; }
+            // Сбойный разрез не должен стирать то, что уже показано:
+            // «список не приехал» и «список пуст» выглядят одинаково.
+            setUserState((prev) => mergeUserState(prev, state));
+          })
+          .catch(() => { /* следующее событие перечитает снова */ });
+      }, 1500);
+    };
+    const unsubscribe = subscribeUserState(user?.uid, scheduleReload);
 
     const stopConfig = initRemoteConfig({ uid: user?.uid });
     /*
@@ -416,7 +456,7 @@ export default function App() {
       context: { shell: platform.shell, telegram: platform.telegram, ...(source ? { source } : {}) },
     });
 
-    return () => { alive = false; unsubscribe?.(); stopConfig?.(); };
+    return () => { alive = false; clearTimeout(reloadTimer); unsubscribe?.(); stopConfig?.(); };
   }, [user?.uid, auth.isDegraded, platform.shell, platform.telegram]);
 
   /*
@@ -732,14 +772,14 @@ export default function App() {
 
     // Снимок профиля до действия: отменить решение иначе нельзя —
     // applySignal необратим из-за старения и массы настроения.
-    setLastDecision({ entry, action, previousTaste: taste });
+    setLastDecision({ entry, action, previousTaste: tasteRef.current });
 
     // Списки и профиль обновляем в том же кадре: ждать ответа базы,
     // чтобы отметка появилась на экране, — значит выглядеть сломанным.
-    setUserState((prev) => applyLocalDecision(prev, title, action));
+    decide(title, action);
 
-    const nextTaste = await recordReaction({
-      uid: user?.uid, title, action, taste,
+    await recordReaction({
+      uid: user?.uid, title, action, taste: tasteRef.current, onTaste: setTaste,
       surface: deckMode,
       // Что движок обещал по этой карточке — чтобы потом сверить с исходом.
       prediction: {
@@ -749,8 +789,7 @@ export default function App() {
         score: entry.score ?? null,
       },
     });
-    setTaste(nextTaste);
-  }, [user?.uid, taste, deckMode, room]);
+  }, [user?.uid, deckMode, room, decide, setTaste]);
 
   /**
    * Отметка прямо из карточки фильма.
@@ -763,16 +802,16 @@ export default function App() {
   const handleToggleDecision = useCallback(async (title, action) => {
     const already = history[title.id] === action;
     if (already) {
-      setUserState((prev) => removeLocalDecision(prev, title.id));
-      const restored = await undoDecision({ uid: user?.uid, titleId: title.id, previousTaste: taste });
-      setTaste(restored ?? taste);
+      undecide(title.id);
+      await undoDecision({ uid: user?.uid, titleId: title.id, previousTaste: tasteRef.current });
       return;
     }
 
-    setUserState((prev) => applyLocalDecision(prev, title, action));
-    const nextTaste = await recordReaction({ uid: user?.uid, title, action, taste, surface: 'details' });
-    setTaste(nextTaste);
-  }, [history, user?.uid, taste]);
+    decide(title, action);
+    await recordReaction({
+      uid: user?.uid, title, action, taste: tasteRef.current, onTaste: setTaste, surface: 'details',
+    });
+  }, [history, user?.uid, decide, undecide, setTaste]);
 
   const handleToggleWatched = useCallback(async (title) => {
     const watched = history[title.id] === 'watched';
@@ -785,15 +824,15 @@ export default function App() {
      * перезагрузки всякий раз, когда канал обрывался. В Telegram он
      * обрывается регулярно.
      */
-    setUserState((prev) => (watched
-      ? removeLocalDecision(prev, title.id)
-      : applyLocalDecision(prev, title, ACTION.WATCHED)));
+    if (watched) undecide(title.id);
+    else decide(title, ACTION.WATCHED);
 
-    const nextTaste = await markWatchedPersonal({ uid: user?.uid, title, taste, watched: !watched });
-    setTaste(nextTaste);
+    await markWatchedPersonal({
+      uid: user?.uid, title, taste: tasteRef.current, onTaste: setTaste, watched: !watched,
+    });
     if (room.code) await room.markWatched(title.id, !watched);
     toasts.success(watched ? 'Вернули в ленту' : 'Отметили как просмотренное');
-  }, [history, user?.uid, taste, room, toasts]);
+  }, [history, user?.uid, room, toasts, decide, undecide, setTaste]);
 
   /**
    * Отмена решения. Возвращает карточку в колоду и откатывает профиль
@@ -816,22 +855,20 @@ export default function App() {
       return;
     }
 
-    setUserState((prev) => removeLocalDecision(prev, entry.title.id));
-    const restored = await undoDecision({
-      uid: user?.uid, titleId: entry.title.id, previousTaste,
-    });
-    setTaste(restored ?? previousTaste);
+    undecide(entry.title.id);
+    setTaste(previousTaste);
+    await undoDecision({ uid: user?.uid, titleId: entry.title.id, previousTaste });
     haptic('light');
     toasts.push(`Вернули «${entry.title.title}»`);
-  }, [lastDecision, user?.uid, toasts]);
+  }, [lastDecision, user?.uid, toasts, undecide, setTaste]);
 
   /** То же самое из списков «Моё»: убрать решение и вернуть фильм в выбор. */
   const handleUndoFromList = useCallback(async (stub) => {
     const titleId = stub.id ?? stub.titleId;
-    setUserState((prev) => removeLocalDecision(prev, titleId));
-    await undoDecision({ uid: user?.uid, titleId, previousTaste: taste });
+    undecide(titleId);
+    await undoDecision({ uid: user?.uid, titleId, previousTaste: tasteRef.current });
     toasts.push(`«${stub.title}» снова в выборе`);
-  }, [user?.uid, taste, toasts]);
+  }, [user?.uid, toasts, undecide]);
 
   /**
    * Оценка фильма. Заодно помечает его просмотренным: оценить можно
@@ -855,23 +892,21 @@ export default function App() {
       ? previous
       : ACTION.WATCHED;
 
-    setUserState((prev) => applyLocalDecision(prev, title, action, { rating: value }));
-    const nextTaste = await rateTitle({ uid: user?.uid, title, rating: value, taste, action });
-    setTaste(nextTaste);
+    decide(title, action, { rating: value });
+    await rateTitle({
+      uid: user?.uid, title, rating: value, taste: tasteRef.current, onTaste: setTaste, action,
+    });
     haptic('success');
     toasts.success(`Оценка ${value} — учтём в рекомендациях`);
-  }, [user?.uid, taste, toasts, userState?.history]);
+  }, [user?.uid, toasts, userState?.history, decide, setTaste]);
 
   const handleRemoveFavorite = useCallback(async (stub) => {
     const titleId = stub.id ?? stub.titleId;
-    setUserState((prev) => removeLocalDecision(prev, titleId));
-    const nextTaste = await toggleFavorite({
-      uid: user?.uid, title: { ...stub, id: titleId }, isFavorite: true, taste,
-    });
-    setTaste(nextTaste);
-    await undoDecision({ uid: user?.uid, titleId, previousTaste: taste });
+    undecide(titleId);
+    // `undoDecision` убирает и из избранного — отдельная запись не нужна.
+    await undoDecision({ uid: user?.uid, titleId, previousTaste: tasteRef.current });
     toasts.push(`«${stub.title}» убран из понравившихся`);
-  }, [user?.uid, taste, toasts]);
+  }, [user?.uid, toasts, undecide]);
 
   const startActorDeck = useCallback((person) => {
     setActorDeck(person);

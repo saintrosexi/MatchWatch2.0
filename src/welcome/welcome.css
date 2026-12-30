@@ -4,6 +4,7 @@
    Токены общие с приложением: человек, открывший его после витрины,
    должен узнать те же цвета и тот же свет на кромках. */
 
+@import '../styles/fonts.css';
 @import '../styles/tokens.css';
 
 *, *::before, *::after { box-sizing: border-box; }

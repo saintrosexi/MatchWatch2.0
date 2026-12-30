@@ -106,12 +106,16 @@ async function request(path, { method = 'GET', body, timeoutMs = 12_000, retries
 }
 
 /** GET с дедупликацией одновременных запросов и коротким кэшем. */
-async function cachedGet(path, { ttl = MEMO_TTL, ...options } = {}) {
+function cachedGet(path, { ttl = MEMO_TTL, ...options } = {}) {
+  return memoized(path, ttl, () => request(path, options));
+}
+
+async function memoized(path, ttl, load) {
   const hit = memoCache.get(path);
   if (hit && hit.expiresAt > Date.now()) return hit.value;
   if (inflight.has(path)) return inflight.get(path);
 
-  const promise = request(path, options)
+  const promise = load()
     .then((value) => {
       memoCache.set(path, { value, expiresAt: Date.now() + ttl });
       return value;
@@ -147,6 +151,10 @@ export const api = {
 
   /** Догрузка детальных тегов пачкой (фоном под колоду). */
   enrich: (ids, options) => request('/tmdb/enrich', { method: 'POST', body: { ids }, ...options }),
+
+  /** То же для постоянного набора: он один на всех и за сеанс не меняется. */
+  enrichFixed: (ids, options) => memoized(`enrich:${ids.join(',')}`, 30 * 60_000,
+    () => request('/tmdb/enrich', { method: 'POST', body: { ids }, ...options })),
 
   search: (q, type = 'movie', options) => cachedGet(`/tmdb/search${qs({ q, type })}`, { ttl: 5 * 60_000, ...options }),
 
