@@ -345,6 +345,9 @@ export default function App() {
 
   useEffect(() => { saveLocal(STORAGE_KEYS.FILTERS, filters); }, [filters]);
 
+  /** Чьё состояние сейчас загружено. */
+  const stateOwner = useRef(null);
+
   /* ── Данные пользователя ─────────────────────────────────────── */
   useEffect(() => {
     /*
@@ -355,6 +358,13 @@ export default function App() {
      */
     if (!user?.uid && !auth.isDegraded) return undefined;
     let alive = true;
+
+    // Вошёл другой человек — списки и вкус прежнего ему не принадлежат.
+    if (stateOwner.current && stateOwner.current !== user?.uid) {
+      setUserState(null);
+      setTaste(createEmptyProfile());
+    }
+    stateOwner.current = user?.uid ?? null;
 
     loadUserState(user?.uid)
       .then((state) => {

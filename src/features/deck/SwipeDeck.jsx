@@ -61,6 +61,9 @@ export function SwipeDeck({
    */
   const [rating, setRating] = useState(null);
   const lastEntry = useRef(null);
+  /** Карточка, по которой решение ещё не принято. */
+  const undecided = useRef(null);
+  undecided.current = current?.id ?? null;
 
   /*
    * Решение принято — карточка уходит немедленно.
@@ -78,6 +81,13 @@ export function SwipeDeck({
    */
   const commit = useCallback((action) => {
     if (!current || busy) return;
+    /*
+     * Решение приходит с задержкой на полёт карточки, и за это время её
+     * могла забрать другая кнопка. Второе решение по ушедшей карточке
+     * ставило блокировку, которую некому было снять, — лента замирала.
+     */
+    if (undecided.current !== current.id) return;
+    undecided.current = null;
     setBusy(true);
     lastEntry.current = current;
     const decided = current;

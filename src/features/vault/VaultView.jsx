@@ -84,7 +84,7 @@ export function VaultView({
           empty={{
             icon: Bookmark,
             title: 'Список желаемого пуст',
-            text: 'Свайп вправо кладёт фильм сюда — это всё, что вы хотите посмотреть.',
+            text: 'Свайп вниз или кнопка с закладкой кладут фильм сюда — это всё, что вы хотите посмотреть.',
             action: onOpenDeck && (
               <button type="button" className="btn btn--primary" onClick={onOpenDeck}>
                 <Flame size={16} /> Открыть ленту

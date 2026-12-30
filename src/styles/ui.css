@@ -223,7 +223,8 @@
 .toast-layer {
   position: fixed;
   left: 50%;
-  top: calc(var(--safe-top) + var(--tg-top) + 68px);
+  /* `--tg-top` уже включает вырез: складывать их — отсчитать его дважды. */
+  top: calc(var(--safe-top) + 68px);
   transform: translateX(-50%);
   z-index: var(--z-toast);
   display: flex;

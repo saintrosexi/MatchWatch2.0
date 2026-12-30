@@ -56,13 +56,10 @@ export async function resolveUser(provider, externalKey, { email, profile = {}, 
   }
 
   const authUser = (await authAdmin.findByEmail(email))
-    ?? (await authAdmin.createUser({
-      email,
-      metadata: {
-        display_name: profile.displayName ?? null,
-        photo_url: profile.photoURL ?? null,
-        provider,
-      },
+    ?? (await createOrFind(email, {
+      display_name: profile.displayName ?? null,
+      photo_url: profile.photoURL ?? null,
+      provider,
     }));
 
   const userId = authUser.id;
@@ -76,6 +73,25 @@ export async function resolveUser(provider, externalKey, { email, profile = {}, 
   await touchProfile(userId, { ...profile, primaryProvider: provider });
 
   return { userId, created: true, email };
+}
+
+/**
+ * Создаёт пользователя, а если его в этот же миг создал соседний запрос —
+ * берёт готового.
+ *
+ * Клиент повторяет вход, когда ответ потерялся в мобильной сети, и первый
+ * запрос при этом ещё работает. Оба не находят пользователя, оба создают,
+ * второй упирается в уникальный индекс по email — и первый же вход
+ * человека заканчивался ошибкой.
+ */
+async function createOrFind(email, metadata) {
+  try {
+    return await authAdmin.createUser({ email, metadata });
+  } catch (error) {
+    const winner = await authAdmin.findByEmail(email).catch(() => null);
+    if (winner) return winner;
+    throw error;
+  }
 }
 
 /**

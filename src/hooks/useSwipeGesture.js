@@ -49,6 +49,22 @@ const INERT = 'button, a, [data-no-drag]';
 /** Цель события не обязана быть элементом — у текстового узла нет closest. */
 const inInert = (target) => typeof target?.closest === 'function' && Boolean(target.closest(INERT));
 
+/**
+ * Куда улетает карточка по горизонтали: 'right', 'left' или null — остаётся.
+ *
+ * Сторону решает положение карточки. Бросок в обратную сторону означает
+ * «передумал»: раньше карточка, утянутая влево и отпущенная на возврате,
+ * засчитывалась как «нравится».
+ */
+export function horizontalDecision({ x, velocity, threshold }) {
+  const fast = Math.abs(velocity) > VELOCITY_THRESHOLD;
+  if (fast && Math.sign(velocity) !== Math.sign(x)) return null;
+  if (Math.abs(x) > threshold || (fast && Math.abs(x) > threshold * 0.4)) {
+    return x > 0 ? 'right' : 'left';
+  }
+  return null;
+}
+
 export function useSwipeGesture({
   onDecision, onProgress, onTap, enabled = true,
   /*
@@ -70,6 +86,8 @@ export function useSwipeGesture({
     dragged: false,
     /** Когда тап уже отдали наружу: страховка от двойного срабатывания. */
     lastTap: 0,
+    /** Карточка уже улетает: до её ухода новых решений не принимаем. */
+    flying: false,
     /** Замеры и штампы текущей карточки: пересчитываются при её смене. */
     cache: null,
   });
@@ -147,6 +165,7 @@ export function useSwipeGesture({
 
   /** Программный «бросок» — для кнопок под колодой и для клавиатуры. */
   const fling = useCallback((direction, decision) => {
+    if (state.current.flying) return;
     const node = cardRef.current;
     if (!node) { onDecision?.(decision); return; }
 
@@ -155,16 +174,20 @@ export function useSwipeGesture({
       : direction === 'down' ? { x: 0, y: distance }
         : { x: direction === 'right' ? distance : -distance, y: state.current.y * 0.4 };
 
+    state.current.flying = true;
     node.classList.add('card--flying');
     node.style.transition = 'transform 420ms var(--ease-out), opacity 420ms var(--ease-out)';
     node.style.transform = `translate3d(${target.x}px, ${target.y}px, 0) rotate(${direction === 'right' ? 22 : direction === 'left' ? -22 : 0}deg)`;
     node.style.opacity = '0';
 
-    setTimeout(() => onDecision?.(decision), 190);
+    setTimeout(() => {
+      state.current.flying = false;
+      onDecision?.(decision);
+    }, 190);
   }, [onDecision]);
 
   const onPointerDown = useCallback((event) => {
-    if (!enabled) return;
+    if (!enabled || state.current.flying) return;
     // Кнопки внутри карточки не должны запускать перетаскивание.
     if (inInert(event.target)) return;
 
@@ -233,8 +256,6 @@ export function useSwipeGesture({
     try { node?.releasePointerCapture?.(s.pointerId); } catch { /* уже освобождён */ }
 
     const threshold = s.width * DISTANCE_RATIO;
-    const fastEnough = Math.abs(s.velocity) > VELOCITY_THRESHOLD;
-    const farEnough = Math.abs(s.x) > threshold;
     const height = s.cache?.height ?? 480;
     const vertical = verticalEnabled && Math.abs(s.y) > height * UP_THRESHOLD;
 
@@ -258,9 +279,9 @@ export function useSwipeGesture({
       fling(up ? 'up' : 'down', up ? 'watched' : 'later');
       return;
     }
-    if (farEnough || (fastEnough && Math.abs(s.x) > threshold * 0.4)) {
-      const right = s.x > 0 || (fastEnough && s.velocity > 0);
-      fling(right ? 'right' : 'left', right ? 'like' : 'pass');
+    const side = horizontalDecision({ x: s.x, velocity: s.velocity, threshold });
+    if (side) {
+      fling(side, side === 'right' ? 'like' : 'pass');
       return;
     }
 

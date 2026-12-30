@@ -95,6 +95,8 @@ export function useAuth() {
   const [justRegistered, setJustRegistered] = useState(false);
   const [links, setLinks] = useState(null);
   const autoAttempted = useRef(false);
+  /** Идущий вход через Telegram: второй параллельный погасил бы его токен. */
+  const telegramSignIn = useRef(null);
 
   useEffect(() => {
     if (!supabaseReady()) {
@@ -183,7 +185,7 @@ export function useAuth() {
     };
   }, []);
 
-  const signInWithTelegram = useCallback(async () => {
+  const runTelegramSignIn = useCallback(async () => {
     setStatus(STATUS.SIGNING_IN);
     setError(null);
     breadcrumb('auth: telegram start');
@@ -197,13 +199,26 @@ export function useAuth() {
       // Сервер проверил подпись и решил, в какой аккаунт нас пускать:
       // в привязанный, если Telegram уже прицеплен к чужому email,
       // иначе в собственный телеграмный.
-      const result = await api.authTelegram(initData);
+      let result = await api.authTelegram(initData);
 
       if (result.mode === 'otp') {
-        const { error: otpError } = await supabase.auth.verifyOtp({
+        const exchange = () => supabase.auth.verifyOtp({
           token_hash: result.tokenHash,
           type: 'magiclink',
         });
+        let { error: otpError } = await exchange();
+
+        /*
+         * У пользователя живёт только последний выписанный токен. Если
+         * запрос входа повторялся из-за сети, запоздавший первый ответ
+         * гасит токен, который уже у нас в руках. Берём свежий — один раз.
+         */
+        if (otpError?.code === 'otp_expired') {
+          const { created } = result;
+          result = await api.authTelegram(initData);
+          result.created = created || result.created;
+          ({ error: otpError } = await exchange());
+        }
         if (otpError) throw otpError;
       } else {
         await signInWithDerivedCredentials(result);
@@ -225,6 +240,12 @@ export function useAuth() {
       throw e;
     }
   }, []);
+
+  const signInWithTelegram = useCallback(() => {
+    telegramSignIn.current ??= runTelegramSignIn()
+      .finally(() => { telegramSignIn.current = null; });
+    return telegramSignIn.current;
+  }, [runTelegramSignIn]);
 
   /* ── Привязка Telegram к уже существующему аккаунту ───────────── */
 
@@ -328,6 +349,8 @@ export function useAuth() {
   }, []);
 
   const logout = useCallback(async () => {
+    // Человек вышел сам — автовход не должен тут же вернуть его обратно.
+    autoAttempted.current = true;
     if (supabaseReady()) await supabase.auth.signOut().catch(() => {});
     setUser(null);
     setLinks(null);

@@ -239,7 +239,7 @@
 }
 .taste-bars { display: flex; flex-direction: column; gap: var(--s-3); }
 .taste-bar { display: flex; align-items: center; gap: var(--s-3); }
-.taste-bar__label { width: 92px; font-size: var(--t-small); color: var(--text-mid); flex: 0 0 auto; }
+.taste-bar__label { width: 122px; font-size: var(--t-small); color: var(--text-mid); flex: 0 0 auto; }
 .taste-bar__track { flex: 1; height: 6px; border-radius: var(--r); background: var(--ink-700); overflow: hidden; }
 .taste-bar__fill { height: 100%; border-radius: inherit; background: var(--accent); transition: width var(--dur-slow) var(--ease-out); }
 .taste-bar__value { width: 34px; text-align: right; font-family: var(--font-mono); font-size: var(--t-small); color: var(--text-hi); }

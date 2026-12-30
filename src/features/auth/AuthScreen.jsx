@@ -64,7 +64,7 @@ export function AuthScreen({ auth }) {
           <button
             type="button"
             className="btn btn--primary btn--lg btn--block"
-            onClick={() => auth.signInWithTelegram()}
+            onClick={() => auth.signInWithTelegram().catch(() => { /* текст уже в auth.error */ })}
             disabled={busy || auth.status === 'signing-in'}
           >
             {auth.status === 'signing-in'

@@ -33,8 +33,13 @@ export function useRoom({ user, taste, anchors }) {
   const seenMatches = useRef(new Set());
   const unsubscribeRef = useRef(null);
   const reconnectedRef = useRef(false);
-  /** Номер попытки переподключения — он же ключ перезапуска подписки. */
+  /** Ключ перезапуска подписки: только растёт. */
   const [attempt, setAttempt] = useState(0);
+  /** Неудачи подряд — от них зависит пауза. Не состояние: сброс счётчика
+      не должен пересоздавать только что ожившую подписку. */
+  const failures = useRef(0);
+  /** Комната, к которой относится `seenMatches`. */
+  const seenFor = useRef(null);
 
   /*
    * Подписка на состояние комнаты и присутствие участников.
@@ -47,7 +52,13 @@ export function useRoom({ user, taste, anchors }) {
     if (!code || !user?.uid) return undefined;
 
     setStatus('joining');
-    seenMatches.current = new Set();
+    // При переподключении память о мэтчах остаётся: иначе свежий мэтч
+    // праздновался бы второй раз.
+    if (seenFor.current !== code) {
+      seenFor.current = code;
+      seenMatches.current = new Set();
+      failures.current = 0;
+    }
     let retryTimer = null;
 
     unsubscribeRef.current = subscribeRoom(code, {
@@ -56,6 +67,7 @@ export function useRoom({ user, taste, anchors }) {
         setState(next);
         setStatus('live');
         setError(null);
+        failures.current = 0;
 
         if (reconnectedRef.current) {
           reconnectedRef.current = false;
@@ -84,7 +96,8 @@ export function useRoom({ user, taste, anchors }) {
         // Пауза растёт, но упирается в потолок: комната — живой разговор,
         // и ждать минуту переподключения бессмысленно.
         if (retryTimer) return;
-        const delay = Math.min(1000 * 2 ** attempt, 15_000);
+        const delay = Math.min(1000 * 2 ** failures.current, 15_000);
+        failures.current += 1;
         retryTimer = setTimeout(() => {
           reconnectedRef.current = true;
           setAttempt((n) => n + 1);
@@ -99,11 +112,6 @@ export function useRoom({ user, taste, anchors }) {
       unsubscribeRef.current = null;
     };
   }, [code, user?.uid, attempt]);
-
-  // Успешный кадр состояния снимает счётчик: следующий обрыв начнёт с нуля.
-  useEffect(() => {
-    if (status === 'live' && attempt !== 0) setAttempt(0);
-  }, [status, attempt]);
 
   /* Возврат из фона: Telegram сворачивают постоянно. */
   useEffect(() => {

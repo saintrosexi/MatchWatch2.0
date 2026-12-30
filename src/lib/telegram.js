@@ -53,6 +53,9 @@ export function initTelegramShell({ onThemeChange, onViewportChange } = {}) {
     app.onEvent?.('themeChanged', () => { applyTheme(app); onThemeChange?.(readTheme()); });
     app.onEvent?.('viewportChanged', () => { applyInsets(app); onViewportChange?.(); });
     app.onEvent?.('fullscreenChanged', () => applyInsets(app));
+    // Отступы приезжают отдельными событиями, уже после входа в fullscreen.
+    app.onEvent?.('safeAreaChanged', () => applyInsets(app));
+    app.onEvent?.('contentSafeAreaChanged', () => applyInsets(app));
 
     return { available: true, version: app.version, platform: app.platform };
   } catch (error) {
@@ -85,6 +88,9 @@ function applyInsets(app) {
   const safe = app.safeAreaInset ?? {};
   root.setProperty('--tg-top', `${(content.top ?? 0) + (safe.top ?? 0)}px`);
   root.setProperty('--tg-bottom', `${(content.bottom ?? 0) + (safe.bottom ?? 0)}px`);
+  // Вырез устройства отдельно: Android WebView не отдаёт его через env().
+  root.setProperty('--tg-safe-top', `${safe.top ?? 0}px`);
+  root.setProperty('--tg-safe-bottom', `${safe.bottom ?? 0}px`);
   if (app.viewportStableHeight) {
     root.setProperty('--tg-viewport', `${app.viewportStableHeight}px`);
   }

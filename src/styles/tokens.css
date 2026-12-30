@@ -144,8 +144,12 @@
   --z-toast: 110;
 
   /* ── Безопасные зоны (Telegram fullscreen + iOS notch) ─────── */
-  --safe-top: env(safe-area-inset-top, 0px);
-  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --tg-safe-top: 0px;
+  --tg-safe-bottom: 0px;
+  /* Один и тот же вырез из двух источников: Android WebView знает его
+     только от Telegram, браузер — только из env(). */
+  --safe-top: max(env(safe-area-inset-top, 0px), var(--tg-safe-top));
+  --safe-bottom: max(env(safe-area-inset-bottom, 0px), var(--tg-safe-bottom));
   --tg-top: 0px;
   --tg-bottom: 0px;
   /*
